@@ -11,8 +11,10 @@ from openpyxl import Workbook
 from config_manager import config
 from services.storage_service import (
     load_operation_status, save_operation_status,
-    load_operation_daily_data, save_operation_session_data,
-    read_leave_db, write_leave_db, sanitize_iso_date, parse_smart_date,
+    load_operation_daily_data, load_operation_monthly_data,
+    build_monthly_operation_excel, save_operation_session_data,
+    read_leave_db, write_leave_db, sanitize_iso_date,
+    parse_smart_date, parse_smart_month,
     CURRENT_DUTIES_FILE, PENDING_ALERTS_FILE, DATA_DIR, read_json_file
 )
 from services import leave_service
@@ -435,6 +437,61 @@ async def api_operations_export_excel(request: web.Request, user: dict):
     excel_buf.seek(0)
 
     filename = f"operation_report_{parsed_d.strftime('%Y%m%d')}.xlsx"
+    return web.Response(
+        body=excel_buf.getvalue(),
+        content_type="application/vnd.openxmlformats-officedocument.spreadsheetml.sheet",
+        headers={"Content-Disposition": f'attachment; filename="{filename}"'}
+    )
+
+@routes.get("/api/operations/monthly")
+@require_admin
+async def api_operations_monthly(request: web.Request, user: dict):
+    month_query = request.query.get("month", "").strip() or "เดือนนี้"
+    parsed_ym = parse_smart_month(month_query, config.timezone)
+    if not parsed_ym:
+        return web.json_response({"success": False, "error": "รูปแบบเดือน/ปีไม่ถูกต้อง"}, status=400)
+
+    year, m = parsed_ym
+    monthly_data = await load_operation_monthly_data(year, m)
+    results = []
+    total_time_sec = 0
+
+    for uid, udata in (monthly_data or {}).items():
+        user_total = int(udata.get("total_seconds", 0))
+        total_time_sec += user_total
+        results.append({
+            "user_id": uid,
+            "player_name": udata.get("player_name", f"User {uid}"),
+            "days_worked": int(udata.get("days_worked", 0)),
+            "sessions_count": int(udata.get("sessions_count", 0)),
+            "total_seconds": user_total,
+            "total_formatted": format_duration(user_total)
+        })
+
+    results.sort(key=lambda x: x["total_seconds"], reverse=True)
+
+    return web.json_response({
+        "success": True,
+        "month": f"{year:04d}-{m:02d}",
+        "total_users": len(results),
+        "total_time_seconds": total_time_sec,
+        "total_time_formatted": format_duration(total_time_sec),
+        "records": results
+    })
+
+@routes.get("/api/operations/export_monthly_excel")
+@require_admin
+async def api_operations_export_monthly_excel(request: web.Request, user: dict):
+    month_query = request.query.get("month", "").strip() or "เดือนนี้"
+    parsed_ym = parse_smart_month(month_query, config.timezone)
+    if not parsed_ym:
+        return web.HTTPBadRequest(text="รูปแบบเดือน/ปีไม่ถูกต้อง")
+
+    year, m = parsed_ym
+    monthly_data = await load_operation_monthly_data(year, m)
+    excel_buf, _, _ = build_monthly_operation_excel(year, m, monthly_data)
+
+    filename = f"operation_monthly_report_{year:04d}{m:02d}.xlsx"
     return web.Response(
         body=excel_buf.getvalue(),
         content_type="application/vnd.openxmlformats-officedocument.spreadsheetml.sheet",

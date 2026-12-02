@@ -17,9 +17,10 @@ from openpyxl import Workbook
 
 from config_manager import config
 from services.storage_service import (
-    parse_smart_date,
+    parse_smart_date, parse_smart_month,
     load_operation_status, save_operation_status,
-    load_operation_daily_data, save_operation_session_data,
+    load_operation_daily_data, load_operation_monthly_data,
+    build_monthly_operation_excel, save_operation_session_data,
     chunk_lines_by_length, get_embed_length, add_chunked_fields,
     OPERATIONS_DIR, DATA_DIR
 )
@@ -1368,6 +1369,38 @@ class OperationsCog(commands.Cog):
         embed.add_field(name="เวลารวมทั้งหมด", value=format_duration(total_time_sec), inline=True)
 
         file = discord.File(excel_buf, filename=f"operation_summary_{query_date.strftime('%Y%m%d')}.xlsx")
+        await interaction.followup.send(embed=embed, file=file, ephemeral=True)
+
+    @app_commands.command(name="operation_get_monthly_data", description="ดึงรายงานการทำงานรายเดือน และส่งออกเป็น Excel")
+    @app_commands.describe(month="เดือน/ปี เช่น เดือนนี้, เดือนที่แล้ว, 11/2569, 11/2026 (เว้นว่าง = เดือนปัจจุบัน)", min_hours="กรองผู้ที่ทำงานรวม >= ชั่วโมงนี้ (เช่น 10)")
+    async def operation_get_monthly_data(self, interaction: discord.Interaction, month: str = "เดือนนี้", min_hours: float = 0.0):
+        if not self.is_assistant_or_above(interaction):
+            return await interaction.response.send_message("คุณไม่มีสิทธิ์ใช้งานคำสั่งนี้", ephemeral=True)
+
+        await interaction.response.defer(ephemeral=True)
+        parsed_ym = parse_smart_month(month, config.timezone)
+        if not parsed_ym:
+            return await interaction.followup.send("รูปแบบเดือน/ปีไม่ถูกต้อง กรุณากรอก เช่น `เดือนนี้`, `เดือนที่แล้ว`, `11/2569` หรือ `11/2026`", ephemeral=True)
+
+        year, m = parsed_ym
+        monthly_data = await load_operation_monthly_data(year, m)
+        if not monthly_data:
+            return await interaction.followup.send(f"ไม่พบข้อมูลการทำงานสำหรับเดือน `{m:02d}/{year}`", ephemeral=True)
+
+        excel_buf, total_users, total_time_sec = await asyncio.to_thread(
+            build_monthly_operation_excel, year, m, monthly_data, min_hours
+        )
+
+        embed = discord.Embed(
+            title=f"รายงานการทำงานประจำเดือน {m:02d}/{year} (พ.ศ. {year + 543})",
+            color=discord.Color.blue()
+        )
+        embed.add_field(name="จำนวนกำลังพล", value=f"{total_users} นาย", inline=True)
+        embed.add_field(name="เวลารวมทั้งหมด", value=format_duration(total_time_sec), inline=True)
+        if min_hours > 0:
+            embed.add_field(name="เงื่อนไขกรอง", value=f">= {min_hours} ชม.", inline=True)
+
+        file = discord.File(excel_buf, filename=f"operation_monthly_summary_{year:04d}{m:02d}.xlsx")
         await interaction.followup.send(embed=embed, file=file, ephemeral=True)
 
     @app_commands.command(name="operation_backup", description="สำรองข้อมูลโฟลเดอร์ data เป็นไฟล์ ZIP")

@@ -1,9 +1,11 @@
 import os
+import io
 import json
 import asyncio
 from typing import Any, Dict, Optional
 import re
 from datetime import date, datetime, timedelta
+from openpyxl import Workbook
 
 BASE_DIR = os.path.dirname(os.path.dirname(__file__))
 DATA_DIR = os.path.join(BASE_DIR, "data")
@@ -98,6 +100,150 @@ async def load_operation_daily_data(date_obj) -> Dict[str, Any]:
     path = get_operation_daily_filepath(date_obj)
     async with _op_data_lock:
         return await read_json_file(path, {}) or {}
+
+async def load_operation_monthly_data(year: int, month: int) -> Dict[str, Any]:
+    """รวมข้อมูลการปฏิบัติงานทั้งเดือนจากไฟล์ YYYY/MM/DD.json ทั้งหมด"""
+    month_dir = os.path.join(OPERATIONS_DIR, f"{year:04d}", f"{month:02d}")
+    if not os.path.isdir(month_dir):
+        return {}
+
+    async with _op_data_lock:
+        def _collect():
+            aggregated: Dict[str, Any] = {}
+            day_files = sorted(f for f in os.listdir(month_dir) if f.endswith(".json"))
+            for fname in day_files:
+                day_str = fname[:-5]
+                date_label = f"{year:04d}-{month:02d}-{day_str}"
+                fpath = os.path.join(month_dir, fname)
+                try:
+                    with open(fpath, "r", encoding="utf-8") as f:
+                        daily_data = json.load(f) or {}
+                except Exception:
+                    continue
+
+                if not isinstance(daily_data, dict):
+                    continue
+
+                for uid, udata in daily_data.items():
+                    if not isinstance(udata, dict):
+                        continue
+                    sessions = udata.get("sessions", [])
+                    if not sessions:
+                        continue
+
+                    entry = aggregated.setdefault(uid, {
+                        "player_name": udata.get("player_name", f"User {uid}"),
+                        "days": set(),
+                        "total_seconds": 0,
+                        "sessions": []
+                    })
+                    if udata.get("player_name"):
+                        entry["player_name"] = udata["player_name"]
+                    entry["days"].add(day_str)
+
+                    for s in sessions:
+                        dur = int(s.get("duration_seconds", 0))
+                        entry["total_seconds"] += dur
+                        entry["sessions"].append({
+                            "date": date_label,
+                            "start": s.get("start", ""),
+                            "end": s.get("end", ""),
+                            "duration_seconds": dur,
+                            "source": s.get("source", "")
+                        })
+
+            result: Dict[str, Any] = {}
+            for uid, entry in aggregated.items():
+                result[uid] = {
+                    "player_name": entry["player_name"],
+                    "days_worked": len(entry["days"]),
+                    "sessions_count": len(entry["sessions"]),
+                    "total_seconds": entry["total_seconds"],
+                    "sessions": entry["sessions"]
+                }
+            return result
+
+        return await asyncio.to_thread(_collect)
+
+def _format_duration_text(total_seconds: int) -> str:
+    total_seconds = max(0, int(total_seconds))
+    hours, rem = divmod(total_seconds, 3600)
+    minutes, seconds = divmod(rem, 60)
+    parts = []
+    if hours > 0:
+        parts.append(f"{hours} ชม.")
+    if minutes > 0:
+        parts.append(f"{minutes} นาที")
+    if seconds > 0 or not parts:
+        parts.append(f"{seconds} วินาที")
+    return " ".join(parts)
+
+def build_monthly_operation_excel(
+    year: int,
+    month: int,
+    monthly_data: Dict[str, Any],
+    min_hours: float = 0.0
+) -> tuple[io.BytesIO, int, int]:
+    """สร้างไฟล์ Excel สรุปรายเดือน (2 Sheets: Monthly Summary และ Session Logs)"""
+    wb = Workbook()
+    ws_summary = wb.active
+    ws_summary.title = "Monthly Summary"
+    ws_summary.append([
+        "Discord ID", "Player Name", "Days Worked", "Total Sessions",
+        "Total Duration (Sec)", "Total Duration (Formatted)", "Total Hours"
+    ])
+
+    ws_logs = wb.create_sheet(title="Session Logs")
+    ws_logs.append([
+        "Date", "Discord ID", "Player Name", "Start Time",
+        "End Time", "Duration (Sec)", "Duration (Formatted)", "Source"
+    ])
+
+    sorted_items = sorted(
+        (monthly_data or {}).items(),
+        key=lambda item: int(item[1].get("total_seconds", 0)),
+        reverse=True
+    )
+
+    total_users = 0
+    total_time_sec = 0
+
+    for uid, udata in sorted_items:
+        user_total_sec = int(udata.get("total_seconds", 0))
+        if (user_total_sec / 3600.0) < min_hours:
+            continue
+
+        total_users += 1
+        total_time_sec += user_total_sec
+        pname = udata.get("player_name", f"User {uid}")
+
+        ws_summary.append([
+            uid,
+            pname,
+            int(udata.get("days_worked", 0)),
+            int(udata.get("sessions_count", 0)),
+            user_total_sec,
+            _format_duration_text(user_total_sec),
+            round(user_total_sec / 3600.0, 2)
+        ])
+
+        for s in udata.get("sessions", []):
+            dur = int(s.get("duration_seconds", 0))
+            ws_logs.append([
+                s.get("date", ""),
+                uid,
+                pname,
+                s.get("start", ""),
+                s.get("end", ""),
+                dur,
+                _format_duration_text(dur),
+                s.get("source", "")
+            ])
+
+    excel_buf = io.BytesIO()
+    wb.save(excel_buf)
+    excel_buf.seek(0)
+    return excel_buf, total_users, total_time_sec
 
 async def save_operation_session_data(user_id: str, player_name: str, start: str, end: str, duration: float, source: str = "manual"):
     try:
@@ -272,6 +418,44 @@ def parse_smart_date(date_str: str, tz=None) -> Optional[date]:
         return parsed_d
     except ValueError:
         return None
+
+def parse_smart_month(month_str: str, tz=None) -> Optional[tuple[int, int]]:
+    """
+    แปลงข้อความเดือน/ปี ให้เป็น (year, month) ในระบบ ค.ศ. เสมอ
+    รองรับ 'เดือนนี้', 'เดือนที่แล้ว', 'MM/YYYY', 'MM/YY', 'YYYY-MM', 'MM-YYYY' (ทั้ง ค.ศ. และ พ.ศ.)
+    """
+    today = datetime.now(tz).date() if tz else date.today()
+    s = (month_str or "").strip().lower()
+    if not s or s in ("วันนี้", "เดือนนี้", "this_month", "current"):
+        return today.year, today.month
+    if s in ("เดือนที่แล้ว", "เดือนก่อน", "last_month"):
+        first_of_this_month = today.replace(day=1)
+        prev_month_last_day = first_of_this_month - timedelta(days=1)
+        return prev_month_last_day.year, prev_month_last_day.month
+
+    tokens = [int(t) for t in re.findall(r"\d+", s)]
+    if len(tokens) == 1:
+        month = tokens[0]
+        year = today.year
+    elif len(tokens) == 2:
+        a, b = tokens
+        if a > 12 or a >= 1000:
+            year, month = a, b
+        else:
+            month, year = a, b
+    else:
+        return None
+
+    if year >= 2400:
+        year -= 543
+    elif 40 <= year <= 99:
+        year = (2500 + year) - 543
+    elif 0 <= year < 40:
+        year = 2000 + year
+
+    if not (1 <= month <= 12) or not (1900 <= year <= 2300):
+        return None
+    return year, month
 
 def sanitize_iso_date(d_str: str) -> str:
     """ซ่อมแซมและปรับปี ค.ศ. / พ.ศ. ให้ถูกต้องเสมอ เช่น หากถูกบันทึกเป็น 2569 หรือ 3112 ให้ปรับเป็น ค.ศ. 2026"""
