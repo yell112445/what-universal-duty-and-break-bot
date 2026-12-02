@@ -1032,6 +1032,13 @@ class OperationsCog(commands.Cog):
                         pass
 
             # 3. กวาดหาแผงประวัติเก่า (แผงก่อนหน้า/แผงที่ค้าง) ในช่องทั้งหมด
+            def _has_active_buttons(m: discord.Message) -> bool:
+                return any(
+                    not getattr(child, "disabled", False)
+                    for row in m.components
+                    for child in getattr(row, "children", [])
+                )
+
             for ch in channels_to_sweep:
                 try:
                     async for msg in ch.history(limit=50):
@@ -1039,7 +1046,7 @@ class OperationsCog(commands.Cog):
                             first_emb = msg.embeds[0]
                             if first_emb.title and "WHAT UNIVERSAL — TIME TRACKER" in first_emb.title:
                                 is_closed = any(f.name == "สถานะระบบ" and "Closed" in (f.value or "") for f in first_emb.fields)
-                                if not is_closed or len(msg.components) > 0:
+                                if not is_closed or _has_active_buttons(msg):
                                     ok = await self.safely_edit_closed_panel(
                                         msg=msg,
                                         emb=closed_embed,
@@ -1103,10 +1110,16 @@ class OperationsCog(commands.Cog):
             async for old_msg in interaction.channel.history(limit=35):
                 if old_msg.author.id == self.bot.user.id and old_msg.embeds:
                     if "WHAT UNIVERSAL — TIME TRACKER" in (old_msg.embeds[0].title or ""):
-                        try:
-                            await old_msg.edit(view=DisabledOperationView())
-                        except Exception:
-                            pass
+                        has_active_btn = any(
+                            not getattr(child, "disabled", False)
+                            for row in old_msg.components
+                            for child in getattr(row, "children", [])
+                        )
+                        if has_active_btn:
+                            try:
+                                await old_msg.edit(view=DisabledOperationView())
+                            except Exception:
+                                pass
         except Exception as sweep_err:
             logger.warning(f"Sweep previous panels error: {sweep_err}")
 
