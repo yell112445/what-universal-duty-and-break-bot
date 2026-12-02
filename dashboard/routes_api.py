@@ -12,7 +12,7 @@ from config_manager import config
 from services.storage_service import (
     load_operation_status, save_operation_status,
     load_operation_daily_data, load_operation_monthly_data,
-    build_monthly_operation_excel, save_operation_session_data,
+    build_daily_operation_excel, build_monthly_operation_excel, save_operation_session_data,
     read_leave_db, write_leave_db, sanitize_iso_date,
     parse_smart_date, parse_smart_month,
     CURRENT_DUTIES_FILE, PENDING_ALERTS_FILE, DATA_DIR, read_json_file
@@ -367,6 +367,24 @@ async def api_operations_force_stop(request: web.Request, user: dict):
         "message": f"สั่งให้ {pname} ออกเวรเรียบร้อยแล้ว (รวมเวลา: {format_duration(duration)})"
     })
 
+def _resolve_unit_map(bot, user_ids) -> Dict[str, str]:
+    guild = bot.get_guild(config.guild_id)
+    role_mapping = config.role_mapping
+    unit_map: Dict[str, str] = {}
+    if not guild:
+        return unit_map
+    for uid in user_ids:
+        try:
+            member = guild.get_member(int(uid))
+        except ValueError:
+            member = None
+        if member:
+            for rid, rname in role_mapping.items():
+                if member.get_role(rid):
+                    unit_map[str(uid)] = rname
+                    break
+    return unit_map
+
 @routes.get("/api/operations/daily")
 @require_admin
 async def api_operations_daily(request: web.Request, user: dict):
@@ -376,6 +394,7 @@ async def api_operations_daily(request: web.Request, user: dict):
         return web.json_response({"success": False, "error": "รูปแบบวันที่ไม่ถูกต้อง"}, status=400)
 
     daily_data = await load_operation_daily_data(datetime.combine(parsed_d, datetime.min.time()))
+    unit_map = _resolve_unit_map(request.app["bot"], (daily_data or {}).keys())
     results = []
     total_time_sec = 0
 
@@ -385,7 +404,9 @@ async def api_operations_daily(request: web.Request, user: dict):
         results.append({
             "user_id": uid,
             "player_name": udata.get("player_name", f"User {uid}"),
+            "unit": unit_map.get(str(uid), "ไม่ระบุหน่วย"),
             "total_seconds": user_total,
+            "total_hours": round(user_total / 3600.0, 2),
             "total_formatted": format_duration(user_total),
             "sessions_count": len(udata.get("sessions", [])),
             "sessions": udata.get("sessions", [])
@@ -413,28 +434,8 @@ async def api_operations_export_excel(request: web.Request, user: dict):
 
     query_date = datetime.combine(parsed_d, datetime.min.time())
     daily_data = await load_operation_daily_data(query_date)
-
-    wb = Workbook()
-    ws = wb.active
-    ws.title = "Daily Summary"
-    ws.append(["Discord ID", "Player Name", "Start Time", "End Time", "Duration (Sec)", "Duration (Formatted)", "Source"])
-
-    for uid, udata in (daily_data or {}).items():
-        for s in udata.get("sessions", []):
-            dur = int(s.get("duration_seconds", 0))
-            ws.append([
-                uid,
-                udata.get("player_name", ""),
-                s.get("start", ""),
-                s.get("end", ""),
-                dur,
-                format_duration(dur),
-                s.get("source", "")
-            ])
-
-    excel_buf = io.BytesIO()
-    wb.save(excel_buf)
-    excel_buf.seek(0)
+    unit_map = _resolve_unit_map(request.app["bot"], (daily_data or {}).keys())
+    excel_buf, _, _, _ = build_daily_operation_excel(daily_data, unit_map=unit_map)
 
     filename = f"operation_report_{parsed_d.strftime('%Y%m%d')}.xlsx"
     return web.Response(
@@ -453,6 +454,7 @@ async def api_operations_monthly(request: web.Request, user: dict):
 
     year, m = parsed_ym
     monthly_data = await load_operation_monthly_data(year, m)
+    unit_map = _resolve_unit_map(request.app["bot"], (monthly_data or {}).keys())
     results = []
     total_time_sec = 0
 
@@ -462,9 +464,11 @@ async def api_operations_monthly(request: web.Request, user: dict):
         results.append({
             "user_id": uid,
             "player_name": udata.get("player_name", f"User {uid}"),
+            "unit": unit_map.get(str(uid), "ไม่ระบุหน่วย"),
             "days_worked": int(udata.get("days_worked", 0)),
             "sessions_count": int(udata.get("sessions_count", 0)),
             "total_seconds": user_total,
+            "total_hours": round(user_total / 3600.0, 2),
             "total_formatted": format_duration(user_total)
         })
 
@@ -489,7 +493,8 @@ async def api_operations_export_monthly_excel(request: web.Request, user: dict):
 
     year, m = parsed_ym
     monthly_data = await load_operation_monthly_data(year, m)
-    excel_buf, _, _ = build_monthly_operation_excel(year, m, monthly_data)
+    unit_map = _resolve_unit_map(request.app["bot"], (monthly_data or {}).keys())
+    excel_buf, _, _, _ = build_monthly_operation_excel(year, m, monthly_data, unit_map=unit_map)
 
     filename = f"operation_monthly_report_{year:04d}{m:02d}.xlsx"
     return web.Response(

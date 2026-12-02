@@ -20,7 +20,7 @@ from services.storage_service import (
     parse_smart_date, parse_smart_month,
     load_operation_status, save_operation_status,
     load_operation_daily_data, load_operation_monthly_data,
-    build_monthly_operation_excel, save_operation_session_data,
+    build_daily_operation_excel, build_monthly_operation_excel, save_operation_session_data,
     chunk_lines_by_length, get_embed_length, add_chunked_fields,
     OPERATIONS_DIR, DATA_DIR
 )
@@ -1314,7 +1314,41 @@ class OperationsCog(commands.Cog):
         )
         await interaction.followup.send(f"บันทึกให้ **{member.display_name}** Check-out เรียบร้อยแล้ว (รวมเวลา: `{format_duration(duration)}`)", ephemeral=True)
 
-    @app_commands.command(name="operation_get_daily_data", description="ดึงรายงานการทำงานรายวัน และส่งออกเป็น Excel")
+    def _build_unit_map(self, guild: Optional[discord.Guild], user_ids) -> Dict[str, str]:
+        role_mapping = config.role_mapping
+        unit_map: Dict[str, str] = {}
+        if not guild:
+            return unit_map
+        for uid in user_ids:
+            try:
+                member = guild.get_member(int(uid))
+            except ValueError:
+                member = None
+            if member:
+                for rid, rname in role_mapping.items():
+                    if member.get_role(rid):
+                        unit_map[str(uid)] = rname
+                        break
+        return unit_map
+
+    def _build_report_embed(self, title: str, total_users: int, total_time_sec: int, summary_rows: list[dict], is_monthly: bool, min_hours: float = 0.0) -> discord.Embed:
+        embed = discord.Embed(title=title, color=discord.Color.blue())
+        embed.add_field(name="จำนวนกำลังพล", value=f"{total_users} นาย", inline=True)
+        embed.add_field(name="เวลารวมทั้งหมด", value=format_duration(total_time_sec), inline=True)
+        if min_hours > 0:
+            embed.add_field(name="เงื่อนไขกรอง", value=f">= {min_hours} ชม.", inline=True)
+
+        lines = []
+        for idx, r in enumerate(summary_rows, start=1):
+            hrs = round(r["total_seconds"] / 3600.0, 2)
+            extra = f" | {r['days_worked']} วัน" if is_monthly else ""
+            lines.append(
+                f"{idx}. <@{r['user_id']}> (`{r['player_name']}`) — **{format_duration(r['total_seconds'])}** ({hrs:.2f} ชม.{extra} | {r['sessions_count']} รอบ)"
+            )
+        add_chunked_fields(embed, "สรุปยอดรายบุคคล (เรียงตามเวลา)", lines, max_len=900, max_fields=15)
+        return embed
+
+    @app_commands.command(name="operation_get_daily_data", description="ดึงรายงานการทำงานรายวัน (สรุปรายคน) และส่งออกเป็น Excel")
     @app_commands.describe(date="วันที่ (DD/MM/YYYY)", min_hours="กรองผู้ที่ทำงานรวม >= ชั่วโมงนี้ (เช่น 1)")
     async def operation_get_daily_data(self, interaction: discord.Interaction, date: str, min_hours: float = 0.0):
         if not self.is_assistant_or_above(interaction):
@@ -1330,48 +1364,19 @@ class OperationsCog(commands.Cog):
         if not daily_data:
             return await interaction.followup.send(f"ไม่พบข้อมูลการทำงานสำหรับวันที่ `{date}`", ephemeral=True)
 
-        wb = Workbook()
-        ws = wb.active
-        ws.title = "Daily Summary"
-        ws.append(["Discord ID", "Player Name", "Start Time", "End Time", "Duration (Sec)", "Duration (Formatted)", "Source"])
-
-        total_users = 0
-        total_time_sec = 0
-
-        for uid, udata in daily_data.items():
-            user_total_sec = sum(int(s.get("duration_seconds", 0)) for s in udata.get("sessions", []))
-            if (user_total_sec / 3600) < min_hours:
-                continue
-
-            total_users += 1
-            total_time_sec += user_total_sec
-            for s in udata.get("sessions", []):
-                dur = int(s.get("duration_seconds", 0))
-                ws.append([
-                    uid,
-                    udata.get("player_name", ""),
-                    s.get("start", ""),
-                    s.get("end", ""),
-                    dur,
-                    format_duration(dur),
-                    s.get("source", "")
-                ])
-
-        excel_buf = io.BytesIO()
-        wb.save(excel_buf)
-        excel_buf.seek(0)
-
-        embed = discord.Embed(
-            title=f"รายงานการทำงานประจำวันที่ {date}",
-            color=discord.Color.blue()
+        unit_map = self._build_unit_map(interaction.guild, daily_data.keys())
+        excel_buf, total_users, total_time_sec, summary_rows = await asyncio.to_thread(
+            build_daily_operation_excel, daily_data, min_hours, unit_map
         )
-        embed.add_field(name="จำนวนกำลังพล", value=f"{total_users} นาย", inline=True)
-        embed.add_field(name="เวลารวมทั้งหมด", value=format_duration(total_time_sec), inline=True)
 
+        embed = self._build_report_embed(
+            f"รายงานการทำงานประจำวันที่ {parsed_d.strftime('%d/%m/%Y')} (พ.ศ. {parsed_d.year + 543})",
+            total_users, total_time_sec, summary_rows, is_monthly=False, min_hours=min_hours
+        )
         file = discord.File(excel_buf, filename=f"operation_summary_{query_date.strftime('%Y%m%d')}.xlsx")
         await interaction.followup.send(embed=embed, file=file, ephemeral=True)
 
-    @app_commands.command(name="operation_get_monthly_data", description="ดึงรายงานการทำงานรายเดือน และส่งออกเป็น Excel")
+    @app_commands.command(name="operation_get_monthly_data", description="ดึงรายงานการทำงานรายเดือน (สรุปรายคน) และส่งออกเป็น Excel")
     @app_commands.describe(month="เดือน/ปี เช่น เดือนนี้, เดือนที่แล้ว, 11/2569, 11/2026 (เว้นว่าง = เดือนปัจจุบัน)", min_hours="กรองผู้ที่ทำงานรวม >= ชั่วโมงนี้ (เช่น 10)")
     async def operation_get_monthly_data(self, interaction: discord.Interaction, month: str = "เดือนนี้", min_hours: float = 0.0):
         if not self.is_assistant_or_above(interaction):
@@ -1387,19 +1392,15 @@ class OperationsCog(commands.Cog):
         if not monthly_data:
             return await interaction.followup.send(f"ไม่พบข้อมูลการทำงานสำหรับเดือน `{m:02d}/{year}`", ephemeral=True)
 
-        excel_buf, total_users, total_time_sec = await asyncio.to_thread(
-            build_monthly_operation_excel, year, m, monthly_data, min_hours
+        unit_map = self._build_unit_map(interaction.guild, monthly_data.keys())
+        excel_buf, total_users, total_time_sec, summary_rows = await asyncio.to_thread(
+            build_monthly_operation_excel, year, m, monthly_data, min_hours, unit_map
         )
 
-        embed = discord.Embed(
-            title=f"รายงานการทำงานประจำเดือน {m:02d}/{year} (พ.ศ. {year + 543})",
-            color=discord.Color.blue()
+        embed = self._build_report_embed(
+            f"รายงานการทำงานประจำเดือน {m:02d}/{year} (พ.ศ. {year + 543})",
+            total_users, total_time_sec, summary_rows, is_monthly=True, min_hours=min_hours
         )
-        embed.add_field(name="จำนวนกำลังพล", value=f"{total_users} นาย", inline=True)
-        embed.add_field(name="เวลารวมทั้งหมด", value=format_duration(total_time_sec), inline=True)
-        if min_hours > 0:
-            embed.add_field(name="เงื่อนไขกรอง", value=f">= {min_hours} ชม.", inline=True)
-
         file = discord.File(excel_buf, filename=f"operation_monthly_summary_{year:04d}{m:02d}.xlsx")
         await interaction.followup.send(embed=embed, file=file, ephemeral=True)
 

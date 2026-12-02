@@ -6,6 +6,7 @@ from typing import Any, Dict, Optional
 import re
 from datetime import date, datetime, timedelta
 from openpyxl import Workbook
+from openpyxl.styles import Font, PatternFill, Alignment
 
 BASE_DIR = os.path.dirname(os.path.dirname(__file__))
 DATA_DIR = os.path.join(BASE_DIR, "data")
@@ -178,72 +179,143 @@ def _format_duration_text(total_seconds: int) -> str:
         parts.append(f"{seconds} วินาที")
     return " ".join(parts)
 
-def build_monthly_operation_excel(
-    year: int,
-    month: int,
-    monthly_data: Dict[str, Any],
+def _style_worksheet(ws, header_fill_hex: str = "1E293B"):
+    """จัดรูปแบบหัวตารางและความกว้างคอลัมน์ให้อ่านง่ายใน Excel"""
+    header_font = Font(bold=True, color="FFFFFF")
+    header_fill = PatternFill(start_color=header_fill_hex, end_color=header_fill_hex, fill_type="solid")
+    for cell in ws[1]:
+        cell.font = header_font
+        cell.fill = header_fill
+        cell.alignment = Alignment(horizontal="center", vertical="center")
+
+    for col in ws.columns:
+        max_len = 0
+        col_letter = col[0].column_letter
+        for cell in col:
+            val = str(cell.value or "")
+            if len(val) > max_len:
+                max_len = len(val)
+        ws.column_dimensions[col_letter].width = min(max(max_len + 4, 12), 45)
+
+def _build_operation_workbook(
+    summary_title: str,
+    rows: list[dict],
+    is_monthly: bool,
     min_hours: float = 0.0
-) -> tuple[io.BytesIO, int, int]:
-    """สร้างไฟล์ Excel สรุปรายเดือน (2 Sheets: Monthly Summary และ Session Logs)"""
+) -> tuple[io.BytesIO, int, int, list[dict]]:
+    """สร้าง Workbook สรุปรายคน (Sheet 1) + ประวัติรอบงาน (Sheet 2) สำหรับคิดโบนัส"""
     wb = Workbook()
     ws_summary = wb.active
-    ws_summary.title = "Monthly Summary"
-    ws_summary.append([
-        "Discord ID", "Player Name", "Days Worked", "Total Sessions",
-        "Total Duration (Sec)", "Total Duration (Formatted)", "Total Hours"
+    ws_summary.title = summary_title
+
+    summary_headers = ["No.", "Discord ID", "Player Name", "Unit"]
+    if is_monthly:
+        summary_headers.append("Days Worked")
+    summary_headers.extend([
+        "Total Sessions", "Total Duration (Sec)", "Total Duration (Formatted)", "Total Hours"
     ])
+    ws_summary.append(summary_headers)
 
     ws_logs = wb.create_sheet(title="Session Logs")
-    ws_logs.append([
-        "Date", "Discord ID", "Player Name", "Start Time",
+    log_headers = ["Date"] if is_monthly else []
+    log_headers.extend([
+        "Discord ID", "Player Name", "Unit", "Start Time",
         "End Time", "Duration (Sec)", "Duration (Formatted)", "Source"
     ])
+    ws_logs.append(log_headers)
 
-    sorted_items = sorted(
-        (monthly_data or {}).items(),
-        key=lambda item: int(item[1].get("total_seconds", 0)),
-        reverse=True
-    )
-
-    total_users = 0
+    sorted_rows = sorted(rows, key=lambda r: r["total_seconds"], reverse=True)
+    filtered_rows: list[dict] = []
     total_time_sec = 0
 
-    for uid, udata in sorted_items:
-        user_total_sec = int(udata.get("total_seconds", 0))
+    for item in sorted_rows:
+        user_total_sec = int(item["total_seconds"])
         if (user_total_sec / 3600.0) < min_hours:
             continue
 
-        total_users += 1
+        rank = len(filtered_rows) + 1
         total_time_sec += user_total_sec
-        pname = udata.get("player_name", f"User {uid}")
+        filtered_rows.append(item)
 
-        ws_summary.append([
-            uid,
-            pname,
-            int(udata.get("days_worked", 0)),
-            int(udata.get("sessions_count", 0)),
+        summary_row = [rank, item["user_id"], item["player_name"], item["unit"]]
+        if is_monthly:
+            summary_row.append(item["days_worked"])
+        summary_row.extend([
+            item["sessions_count"],
             user_total_sec,
             _format_duration_text(user_total_sec),
             round(user_total_sec / 3600.0, 2)
         ])
+        ws_summary.append(summary_row)
 
-        for s in udata.get("sessions", []):
+        for s in item["sessions"]:
             dur = int(s.get("duration_seconds", 0))
-            ws_logs.append([
-                s.get("date", ""),
-                uid,
-                pname,
+            log_row = [s.get("date", "")] if is_monthly else []
+            log_row.extend([
+                item["user_id"],
+                item["player_name"],
+                item["unit"],
                 s.get("start", ""),
                 s.get("end", ""),
                 dur,
                 _format_duration_text(dur),
                 s.get("source", "")
             ])
+            ws_logs.append(log_row)
+
+    _style_worksheet(ws_summary, "1E293B")
+    _style_worksheet(ws_logs, "334155")
 
     excel_buf = io.BytesIO()
     wb.save(excel_buf)
     excel_buf.seek(0)
-    return excel_buf, total_users, total_time_sec
+    return excel_buf, len(filtered_rows), total_time_sec, filtered_rows
+
+def build_daily_operation_excel(
+    daily_data: Dict[str, Any],
+    min_hours: float = 0.0,
+    unit_map: Optional[Dict[str, str]] = None
+) -> tuple[io.BytesIO, int, int, list[dict]]:
+    """สร้างไฟล์ Excel สรุปรายวันแบบรายคน (Daily Summary + Session Logs)"""
+    rows = []
+    for uid, udata in (daily_data or {}).items():
+        if not isinstance(udata, dict):
+            continue
+        sessions = udata.get("sessions", [])
+        total_sec = sum(int(s.get("duration_seconds", 0)) for s in sessions)
+        rows.append({
+            "user_id": str(uid),
+            "player_name": udata.get("player_name", f"User {uid}"),
+            "unit": (unit_map or {}).get(str(uid), "ไม่ระบุหน่วย"),
+            "days_worked": 1,
+            "sessions_count": len(sessions),
+            "total_seconds": total_sec,
+            "sessions": sessions
+        })
+    return _build_operation_workbook("Daily Summary", rows, is_monthly=False, min_hours=min_hours)
+
+def build_monthly_operation_excel(
+    year: int,
+    month: int,
+    monthly_data: Dict[str, Any],
+    min_hours: float = 0.0,
+    unit_map: Optional[Dict[str, str]] = None
+) -> tuple[io.BytesIO, int, int, list[dict]]:
+    """สร้างไฟล์ Excel สรุปรายเดือนแบบรายคน (Monthly Summary + Session Logs)"""
+    rows = []
+    for uid, udata in (monthly_data or {}).items():
+        if not isinstance(udata, dict):
+            continue
+        rows.append({
+            "user_id": str(uid),
+            "player_name": udata.get("player_name", f"User {uid}"),
+            "unit": (unit_map or {}).get(str(uid), "ไม่ระบุหน่วย"),
+            "days_worked": int(udata.get("days_worked", 0)),
+            "sessions_count": int(udata.get("sessions_count", 0)),
+            "total_seconds": int(udata.get("total_seconds", 0)),
+            "sessions": udata.get("sessions", [])
+        })
+    return _build_operation_workbook("Monthly Summary", rows, is_monthly=True, min_hours=min_hours)
 
 async def save_operation_session_data(user_id: str, player_name: str, start: str, end: str, duration: float, source: str = "manual"):
     try:
